@@ -92,6 +92,23 @@ class FakeFs extends FileSystem {
     this.throwIfArmed()
     this.editIntents.push(expected)
     const content = this.files.get(target.targetKey) ?? ''
+    // Mirror the real provider: a literal miss raises FS_EDIT_NOT_FOUND and an
+    // ambiguous non-replace_all match raises FS_AMBIGUOUS_EDIT, so the tool's
+    // fuzzy fallback path can be exercised (a silent split/join no-op would
+    // never surface either condition).
+    if (!content.includes(edit.oldString)) {
+      throw new FsError(
+        `old_string was not found in "${target.displayPath}"`,
+        'FS_EDIT_NOT_FOUND',
+      )
+    }
+    const count = content.split(edit.oldString).length - 1
+    if (count > 1 && !edit.replaceAll) {
+      throw new FsError(
+        `old_string matched ${count} times in "${target.displayPath}"; provide a more specific old_string or set replace_all to true`,
+        'FS_AMBIGUOUS_EDIT',
+      )
+    }
     const after = content.split(edit.oldString).join(edit.newString)
     this.files.set(target.targetKey, after)
     return { version: FsVersion('v3'), before: content, after }
@@ -467,6 +484,46 @@ describe('edit tool', () => {
     const result = await call(ctx, 'edit', { file_path: 'a.txt', old_string: 'a', new_string: 'b' }, { session: { header: {} } })
     expect(result.isError).toBe(true)
     expect(result.error).toMatchObject({ info: { code: 'FS_NOT_OBSERVED' } })
+  })
+})
+
+describe('edit tool — fuzzy fallback', () => {
+  it('propagates the literal miss unchanged when fuzzy is not requested', async () => {
+    const { ctx, fs } = await setup()
+    const session = { header: {} }
+    // literal 'hello world' is absent (three spaces); fuzzy:false must surface
+    // the provider's FS_EDIT_NOT_FOUND untouched
+    fs.files.set('key:a.txt', 'hello   world')
+    await call(ctx, 'read', { file_path: 'a.txt' }, { session })
+    const result = await call(ctx, 'edit', { file_path: 'a.txt', old_string: 'hello world', new_string: 'bye' }, { session })
+    expect(result.isError).toBe(true)
+    expect(result.error).toMatchObject({ info: { code: 'FS_EDIT_NOT_FOUND' } })
+  })
+
+  it('retries with the matched text when fuzzy finds the intended block', async () => {
+    const { ctx, fs } = await setup()
+    const session = { header: {} }
+    // literal 'hello world' is absent (extra spacing); whitespace_normalized finds it
+    fs.files.set('key:a.txt', '  hello   world  ')
+    await call(ctx, 'read', { file_path: 'a.txt' }, { session })
+    const result = await call(ctx, 'edit', { file_path: 'a.txt', old_string: 'hello world', new_string: 'bye', fuzzy: true }, { session })
+    if (result.isError) throw new Error('expected fuzzy edit success')
+    expect(result.value).toEqual({ path: '/abs/a.txt', before: '  hello   world  ', after: 'bye' })
+  })
+
+  it('appends the disambiguation suggestion when fuzzy cannot match uniquely', async () => {
+    const { ctx, fs } = await setup()
+    const session = { header: {} }
+    // Single line with the target repeated: auto-disambiguation has no line to
+    // expand to, so the tool surfaces the match locations instead of guessing.
+    fs.files.set('key:a.txt', 'aaa')
+    await call(ctx, 'read', { file_path: 'a.txt' }, { session })
+    const result = await call(ctx, 'edit', { file_path: 'a.txt', old_string: 'a', new_string: 'b', fuzzy: true }, { session })
+    expect(result.isError).toBe(true)
+    const out = text(result)
+    expect(out).toContain('old_string matched 3 times')
+    expect(out).toContain('ambiguous')
+    expect(out).toContain('3 matches')
   })
 })
 

@@ -34,7 +34,7 @@ All keys are optional; the defaults are the shipped read caps.
 | `read` | `file_path`, `offset?`, `limit?` | Line-numbered UTF-8 content with a pagination footer. `offset` is 1-based; `limit` defaults to and caps at the configured `readLimit` (2000). |
 | `read_image` | `file_path` | Reads a PNG/JPEG/WebP/GIF file through the bounded byte seam, persists it through `ctx.attachments.saveImage`, and returns an image block beside a small metadata envelope. It succeeds only when the exact routed model declares image input. |
 | `write` | `file_path`, `content` | Create or fully replace a file. With the policy plugin: overwriting an existing file requires a prior `read` at the unchanged version; creating a new file does not. Without it: unconditional. |
-| `edit` | `file_path`, non-empty `old_string`, `new_string`, `replace_all?` | Literal replacement; unique match required unless `replace_all` is true. With the policy plugin: requires a prior `read` (any window) and the file unchanged since. Without it: unconditional. |
+| `edit` | `file_path`, non-empty `old_string`, `new_string`, `replace_all?`, `fuzzy?` | Literal replacement; unique match required unless `replace_all` is true. When `fuzzy: true` and the literal match fails, tries 7 lenient matching strategies (trimmed lines, whitespace-normalized, indentation-flexible, escape-unfolded, trimmed-boundary, block-anchor, context-aware) before failing, then re-invokes `editText` with the matched text. With the policy plugin: requires a prior `read` (any window) and the file unchanged since. Without it: unconditional. |
 
 Field names are snake_case to match Claude Code and existing harness tool schemas.
 
@@ -84,7 +84,7 @@ Use the write tool to create files or completely replace file contents. Existing
 ##### Edit guidance
 
 ```markdown
-Use the edit tool for targeted changes to existing UTF-8 text files. It replaces literal old_string with new_string; by default old_string must appear exactly once. If old_string appears multiple times, provide a more specific old_string or set replace_all to true. Read the file first (the default fs-observation-policy requires it), unless you just created or edited it in this session.
+Use the edit tool for targeted changes to existing UTF-8 text files. It replaces literal old_string with new_string; by default old_string must appear exactly once. If old_string appears multiple times, provide a more specific old_string or set replace_all to true. Read the file first (the default fs-observation-policy requires it), unless you just created or edited it in this session. When the literal old_string is not found and you are confident the text exists with minor whitespace or indentation differences, set fuzzy to true to try 7 lenient matching strategies before failing.
 ```
 
 #### Token effect
@@ -173,3 +173,4 @@ Append-only; newly visible content follows the reusable request prefix and does 
 - **Extension-declared media type** — the extension selects the declared type and the attachment store's magic-byte validation stays authoritative; a correctly formatted image under a wrong extension is refused with the rename remedy rather than sniffed.
 - **No inline image preview on the tool-result card** — UI surfaces render the image result generically (the durable reference, not pixels); inline rendering is deferred to the UI packages.
 - **No timeout surface** — `read`/`write`/`edit` take no timeout argument and declare no `timeout-policy` budget; cancellation rides `exec.signal` only ([provider rationale](../README.md#no-timeouts-on-file-io)).
+- **`fuzzy` fallback reads the file a second time** — when `fuzzy: true` and the literal match fails, the tool reads the file via `ctx.fs.readText` to try 7 lenient matching strategies, then re-invokes `editText` with the matched text. The extra read is conditional on literal failure and does not alter the observation-policy or sandbox guarantees; the mutation still goes through the provider's atomic edit.

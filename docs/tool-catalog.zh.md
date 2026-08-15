@@ -627,6 +627,10 @@ pwsh 工具是 Windows 组合中 bash 执行器 seam 的 PowerShell 方言消费
     "replace_all": {
       "type": "boolean",
       "description": "Replace all matches. Defaults to false; when false, old_string must appear exactly once."
+    },
+    "fuzzy": {
+      "type": "boolean",
+      "description": "When true, if the literal old_string is not found, try 7 fuzzy strategies (trimmed lines, whitespace-normalized, indentation-flexible, escape-unfolded, trimmed-boundary, block-anchor, context-aware) before failing. Defaults to false."
     }
   },
   "required": [
