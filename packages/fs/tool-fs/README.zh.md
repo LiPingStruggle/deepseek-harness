@@ -34,7 +34,7 @@ await ctx.plugin(ToolFs)                                  // this package — re
 | `read` | `file_path`、`offset?`、`limit?` | 带行号的 UTF-8 内容和分页 footer。`offset` 从 1 开始；`limit` 默认为配置的 `readLimit`（2000），上限也为该值。 |
 | `read_image` | `file_path` | 通过有界字节 seam 读取 PNG/JPEG/WebP/GIF 文件，经 `ctx.attachments.saveImage` 持久保存，并在小型元数据信封旁返回图像块。只有确切路由的模型声明图像输入时才会成功。 |
 | `write` | `file_path`、`content` | 创建文件或完整替换文件。有策略插件时：覆盖现有文件要求先在未变版本上执行 `read`；创建新文件不需要。没有插件时：无条件执行。 |
-| `edit` | `file_path`、非空 `old_string`、`new_string`、`replace_all?` | 字面量替换；除非 `replace_all` 为 true，否则要求唯一匹配。有策略插件时：要求先执行 `read`（任何窗口），且文件此后未变。没有插件时：无条件执行。 |
+| `edit` | `file_path`、非空 `old_string`、`new_string`、`replace_all?`、`fuzzy?` | 字面量替换；除非 `replace_all` 为 true，否则要求唯一匹配。当 `fuzzy: true` 且字面匹配失败时，依次尝试 7 种宽松匹配策略（行去空、空白归一化、缩进灵活、转义展开、边界裁剪、块锚定、上下文感知），找到后用匹配到的真实文本重新调用 `editText`。有策略插件时：要求先执行 `read`（任何窗口），且文件此后未变。没有插件时：无条件执行。 |
 
 字段名使用 snake_case，与 Claude Code 和现有 harness 工具 schema 一致。
 
@@ -84,7 +84,7 @@ Use the write tool to create files or completely replace file contents. Existing
 ##### Edit 指导
 
 ```markdown
-Use the edit tool for targeted changes to existing UTF-8 text files. It replaces literal old_string with new_string; by default old_string must appear exactly once. If old_string appears multiple times, provide a more specific old_string or set replace_all to true. Read the file first (the default fs-observation-policy requires it), unless you just created or edited it in this session.
+Use the edit tool for targeted changes to existing UTF-8 text files. It replaces literal old_string with new_string; by default old_string must appear exactly once. If old_string appears multiple times, provide a more specific old_string or set replace_all to true. Read the file first (the default fs-observation-policy requires it), unless you just created or edited it in this session. When the literal old_string is not found and you are confident the text exists with minor whitespace or indentation differences, set fuzzy to true to try 7 lenient matching strategies before failing.
 ```
 
 #### Token 影响
@@ -173,3 +173,4 @@ Use the edit tool for targeted changes to existing UTF-8 text files. It replaces
 - **媒体类型按扩展名声明**：扩展名选择声明类型，附件存储的魔数校验保持权威；扩展名错误但格式正确的图像会得到改名修复提示，而不是被嗅探接受。
 - **工具结果卡片没有内嵌图像预览**：UI 表面以通用形式渲染图像结果（持久引用而非像素）；内嵌渲染延后到 UI 包处理。
 - **没有超时接口**：`read`/`write`/`edit` 不接受超时参数，也不声明 `timeout-policy` 预算；取消只通过 `exec.signal` 传递（见[提供方理由](../README.md#no-timeouts-on-file-io)）。
+- **`fuzzy` 回退会多读一次文件**：当 `fuzzy: true` 且字面匹配失败时，工具会通过 `ctx.fs.readText` 读取文件内容以尝试 7 种宽松匹配策略，然后用匹配到的文本重新调用 `editText`。额外读取仅在字面失败时发生，不改变观察策略或沙箱保障；变更仍走提供方的原子编辑。

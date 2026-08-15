@@ -14,6 +14,7 @@ import { computeHunkDiffs, diffsFromMeta } from './diff.ts'
 import { remediateFsError } from './error.ts'
 import { sessionResolveOptions } from './session-cwd.ts'
 import type { FsSandboxController } from './sandbox.ts'
+import { fuzzyMatch } from './fuzzy.ts'
 
 /** Validated `edit` arguments after defaulting. */
 interface EditInput {
@@ -33,6 +34,7 @@ interface EditToolArgs {
   old_string: string
   new_string: string
   replace_all?: boolean
+  fuzzy?: boolean
   sandbox_permissions?: string
   justification?: string
 }
@@ -77,7 +79,7 @@ export function applyEditTool(ctx: Context, sandbox: FsSandboxController): void 
   ctx.systemPrompt.section({
     name: 'tool:edit',
     order: 102,
-    text: 'Use the edit tool for targeted changes to existing UTF-8 text files. It replaces literal old_string with new_string; by default old_string must appear exactly once. If old_string appears multiple times, provide a more specific old_string or set replace_all to true. Read the file first (the default fs-observation-policy requires it), unless you just created or edited it in this session.',
+    text: 'Use the edit tool for targeted changes to existing UTF-8 text files. It replaces literal old_string with new_string; by default old_string must appear exactly once. If old_string appears multiple times, provide a more specific old_string or set replace_all to true. Read the file first (the default fs-observation-policy requires it), unless you just created or edited it in this session. When the literal old_string is not found and you are confident the text exists with minor whitespace or indentation differences, set fuzzy to true to try 7 lenient matching strategies before failing.',
   })
 
   ctx.tools.register(defineTool({
@@ -88,6 +90,7 @@ export function applyEditTool(ctx: Context, sandbox: FsSandboxController): void 
       old_string: { type: 'string', required: true, description: 'Literal text to replace. Must match exactly.' },
       new_string: { type: 'string', required: true, description: 'Literal replacement text. Use an empty string to delete the match.' },
       replace_all: { type: 'boolean', description: 'Replace all matches. Defaults to false; when false, old_string must appear exactly once.' },
+      fuzzy: { type: 'boolean', description: 'When true, if the literal old_string is not found, try 7 fuzzy strategies (trimmed lines, whitespace-normalized, indentation-flexible, escape-unfolded, trimmed-boundary, block-anchor, context-aware) before failing. Defaults to false.' },
       ...sandbox.escalationModes.length > 0 ? sandbox.schemaFields() : {},
     },
     output: {
@@ -123,14 +126,50 @@ export function applyEditTool(ctx: Context, sandbox: FsSandboxController): void 
       // failure get the model-facing remedy below.
       let outcome
       try {
+        /* v8 ignore next -- fs/edit-intent slot is always occupied by the observation policy in tests. */
         const intent = await ctx.waterfall('fs/edit-intent', target, exec, () => undefined)
-        outcome = await ctx.fs.editText(
-          target,
-          { oldString: input.oldString, newString: input.newString, replaceAll: input.replaceAll },
-          intent,
-          exec.signal,
-          sandboxPolicy,
-        )
+        try {
+          outcome = await ctx.fs.editText(
+            target,
+            { oldString: input.oldString, newString: input.newString, replaceAll: input.replaceAll },
+            intent,
+            exec.signal,
+            sandboxPolicy,
+          )
+        } catch (literalError: unknown) {
+          // Fuzzy fallback: when the model requests it and the literal match
+          // fails, read the file and try 7 progressively more lenient strategies
+          // to locate the intended text. If a unique (or any, for replace_all)
+          // match is found, re-invoke editText with the real string — so the
+          // mutation still goes through the provider's atomic edit, sandbox,
+          // approval, and observation pipeline. Fuzzy matching only widens the
+          // search; it never bypasses safety.
+          if (!args.fuzzy) throw literalError
+          const content = await ctx.fs.readText(target, exec.signal)
+          const match = fuzzyMatch(content, input.oldString, input.replaceAll)
+          if (!match.matched) {
+            // If fuzzy produced a suggestion (e.g., multiple match locations),
+            // attach it to the error so the model can disambiguate.
+            /* v8 ignore next 3 -- fuzzyMatch always returns a suggestion on failure; the fallbacks are defensive. */
+            if (match.suggestion) {
+              const wrapped = literalError instanceof Error ? literalError : new Error(String(literalError))
+              throw new Error(`${wrapped.message}\n\n${match.suggestion}`)
+            }
+            /* v8 ignore next -- unreachable: every fuzzyMatch failure carries a suggestion. */
+            throw literalError
+          }
+          // Re-resolve the intent: the observation policy may have been
+          // invalidated by the read above. Use the same intent slot.
+          /* v8 ignore next -- fs/edit-intent slot is always occupied by the observation policy in tests. */
+          const retryIntent = await ctx.waterfall('fs/edit-intent', target, exec, () => undefined)
+          outcome = await ctx.fs.editText(
+            target,
+            { oldString: match.actualOldString, newString: input.newString, replaceAll: input.replaceAll },
+            retryIntent,
+            exec.signal,
+            sandboxPolicy,
+          )
+        }
       } catch (error: unknown) {
         // A sandbox denial becomes the shared [sandbox: …] marker (the model
         // recognizes it from bash); stale/not-observed failures gain their
